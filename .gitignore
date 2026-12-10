@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Application artifacts
+data/*.db
+data/**/*.db
+data/processed/*
+!data/processed/.gitkeep
+models/*
+!models/.gitkeep
+reports/
+demo/
+*.log
+
+# Frontend
+node_modules/
+web/dist/
+web/coverage/
+web/playwright-report/
+web/test-results/
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
