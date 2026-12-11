@@ -284,6 +284,7 @@ describe('dashboard API integration flows', () => {
     });
 
     renderApp('/');
+    await userEvent.click(await screen.findByRole('button', { name: 'Project repos' }));
     await userEvent.click(await screen.findByRole('button', { name: 'Train ML model' }));
 
     await waitFor(() =>
@@ -424,6 +425,7 @@ describe('dashboard API integration flows', () => {
     });
 
     renderApp('/');
+    await userEvent.click(await screen.findByRole('button', { name: 'Project repos' }));
     await userEvent.click(await screen.findByRole('button', { name: 'Select all' }));
     await userEvent.click(screen.getByRole('button', { name: 'Train ML model' }));
     await waitFor(() =>
@@ -432,6 +434,47 @@ describe('dashboard API integration flows', () => {
         algorithm: 'auto',
       }),
     );
+  });
+
+  it('trains ML model directly from public Git links without adding repositories to the project', async () => {
+    api.listRepositories.mockResolvedValue([]);
+    api.listAnalyses.mockResolvedValue([]);
+    api.trainMlModel.mockResolvedValue({
+      model_version: 'links789',
+      algorithm: 'random_forest',
+      trained_at: '2026-01-01T00:00:00Z',
+      repository_id: repository.repository_id,
+      repository_name: 'pallets/click',
+      repository_ids: [],
+      repository_names: ['pallets/click'],
+      repository_urls: ['https://github.com/pallets/click.git'],
+      feature_names: ['changed_files'],
+      metrics: {
+        accuracy: 0.9,
+        precision: 0.88,
+        recall: 0.84,
+        f1: 0.86,
+        roc_auc: 0.92,
+        positive_rate: 0.32,
+        train_samples: 45,
+        test_samples: 15,
+      },
+      label_strategy: 'szz_lookahead_5_fix_commits',
+      commit_count_scanned: 120,
+    });
+
+    renderApp('/');
+    await userEvent.click(await screen.findByRole('button', { name: '+ pallets/click' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Train from Git links' }));
+
+    await waitFor(() =>
+      expect(api.trainMlModel).toHaveBeenCalledWith({
+        repository_urls: ['https://github.com/pallets/click.git'],
+        max_commits: 120,
+        algorithm: 'auto',
+      }),
+    );
+    expect(await screen.findByText('Trained via Git links')).toBeInTheDocument();
   });
 
   it('analyzes pre-commit new or updated code files without requiring base or target commits', async () => {

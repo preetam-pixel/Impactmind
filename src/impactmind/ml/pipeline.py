@@ -135,6 +135,7 @@ def train_and_save_model(
     label_strategy: str,
     repository_ids: Sequence[UUID] | None = None,
     repository_names: Sequence[str] | None = None,
+    repository_urls: Sequence[str] | None = None,
     algorithm: Literal["auto", "logistic", "random_forest"] = "auto",
     seed: int = 42,
 ) -> MLModelMetadata:
@@ -201,8 +202,9 @@ def train_and_save_model(
         trained_at=trained_at,
         repository_id=repository_id,
         repository_name=repository_name,
-        repository_ids=tuple(repository_ids) if repository_ids else (repository_id,),
+        repository_ids=tuple(repository_ids) if repository_ids else (),
         repository_names=tuple(repository_names) if repository_names else (repository_name,),
+        repository_urls=tuple(repository_urls) if repository_urls else (),
         feature_names=ML_FEATURE_NAMES,
         metrics=metrics,
         label_strategy=label_strategy,

@@ -149,3 +149,61 @@ def test_ml_multi_repo_training_combines_datasets(
     assert meta["repository_ids"] == [id_a, id_b]
     assert meta["repository_names"] == ["Repo A", "Repo B"]
     assert meta["metrics"]["train_samples"] + meta["metrics"]["test_samples"] >= 20
+
+
+def test_ml_link_based_training_clones_temporarily_without_adding_project_repos(
+    client: TestClient,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import subprocess
+    from impactmind.domain.repository import service as repo_service_module
+
+    source_repo = tmp_path / "upstream-lib"
+    _build_history_repo(source_repo, count=24)
+
+    def fake_clone_public_repository(
+        clone_url: str,
+        destination: Path,
+        limits: object,
+        *,
+        depth: int | None = 50,
+        timeout_seconds: int = 120,
+    ) -> None:
+        del limits, depth, timeout_seconds
+        subprocess.run(
+            ["git", "clone", str(source_repo), str(destination)],
+            check=True,
+            capture_output=True,
+        )
+
+    monkeypatch.setattr(
+        repo_service_module, "clone_public_repository", fake_clone_public_repository
+    )
+
+    bad = client.post(
+        "/api/v1/ml/train",
+        json={"repository_urls": ["file:///etc/passwd"]},
+    )
+    assert bad.status_code == 400
+    assert bad.json()["code"] == "INVALID_REFERENCE"
+
+    trained = client.post(
+        "/api/v1/ml/train",
+        json={
+            "repository_urls": ["https://github.com/example/sample-lib.git"],
+            "max_commits": 50,
+            "lookahead_commits": 4,
+        },
+    )
+    assert trained.status_code == 200, trained.text
+    meta = trained.json()
+    assert meta["repository_ids"] == []
+    assert meta["repository_names"] == ["example/sample-lib"]
+    assert meta["repository_urls"] == ["https://github.com/example/sample-lib.git"]
+    assert meta["metrics"]["train_samples"] + meta["metrics"]["test_samples"] >= 16
+
+    # Verify nothing was registered into project repositories and transient clones are deleted
+    assert client.get("/api/v1/repositories").json() == []
+    assert not (settings.allowed_repo_root_paths[0] / "_ml_tmp").exists()

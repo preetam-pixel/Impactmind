@@ -34,6 +34,7 @@ class MLModelMetadata(FrozenModel):
     repository_name: str
     repository_ids: tuple[UUID, ...] = ()
     repository_names: tuple[str, ...] = ()
+    repository_urls: tuple[str, ...] = ()
     feature_names: tuple[str, ...]
     metrics: MLModelMetrics
     label_strategy: str
@@ -45,14 +46,15 @@ class MLTrainRequest(FrozenModel):
 
     repository_id: UUID | None = None
     repository_ids: tuple[UUID, ...] = ()
+    repository_urls: tuple[str, ...] = ()
     max_commits: int = Field(default=150, ge=20, le=500)
     lookahead_commits: int = Field(default=5, ge=1, le=20)
     algorithm: Literal["auto", "logistic", "random_forest"] = "auto"
 
     @model_validator(mode="after")
     def _validate_repositories(self) -> MLTrainRequest:
-        if not self.resolved_repository_ids:
-            raise ValueError("Provide at least one repository_id or repository_ids")
+        if not self.resolved_repository_ids and not self.resolved_repository_urls:
+            raise ValueError("Provide at least one repository_id, repository_ids, or repository_urls")
         return self
 
     @property
@@ -66,6 +68,16 @@ class MLTrainRequest(FrozenModel):
         for rid in candidates:
             if rid not in ordered:
                 ordered.append(rid)
+        return tuple(ordered)
+
+    @property
+    def resolved_repository_urls(self) -> tuple[str, ...]:
+        """Deduplicated, trimmed non-empty repository URLs in request order."""
+        ordered: list[str] = []
+        for raw in self.repository_urls:
+            cleaned = raw.strip()
+            if cleaned and cleaned not in ordered:
+                ordered.append(cleaned)
         return tuple(ordered)
 
 

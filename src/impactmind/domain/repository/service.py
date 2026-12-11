@@ -7,8 +7,12 @@ This service owns all Git knowledge. It returns typed contracts and a bounded
 from __future__ import annotations
 
 import difflib
+import os
 import shutil
-from collections.abc import Sequence
+import stat
+import tempfile
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -80,6 +84,20 @@ def _parse_commit_line(line: str) -> CommitRef:
         authored_at=parsed_date,
         parents=tuple(parents.split()) if parents else (),
     )
+
+
+def _force_rmtree(path: Path) -> None:
+    """Remove a directory tree even when Git packfiles are marked read-only on Windows."""
+
+    def _on_error(func: Callable[[str], object], target: str, _exc_info: object) -> None:
+        try:
+            os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+            func(target)
+        except OSError:
+            pass
+
+    if path.exists():
+        shutil.rmtree(path, onerror=_on_error)
 
 
 def _git_header_paths(rel_path: str) -> tuple[str, str]:
@@ -306,6 +324,40 @@ class RepositoryService:
             if destination.exists():
                 shutil.rmtree(destination, ignore_errors=True)
             raise
+
+    @contextmanager
+    def clone_temporary(
+        self,
+        urls: Sequence[str],
+        *,
+        depth: int | None = 150,
+    ) -> Iterator[list[tuple[str, Path, str]]]:
+        """Clone public HTTP(S) Git URLs into a transient folder without registering them."""
+        roots = self._settings.allowed_repo_root_paths
+        if not roots:
+            raise PathNotAllowedError(
+                "No repository roots are configured; set IMPACTMIND_ALLOWED_REPO_ROOTS first"
+            )
+        safe_urls = [validate_git_clone_url(url) for url in urls]
+        tmp_parent = ensure_within(roots[0], roots[0] / "_ml_tmp")
+        tmp_parent.mkdir(parents=True, exist_ok=True)
+        session_dir = Path(tempfile.mkdtemp(prefix="train-", dir=tmp_parent))
+        cloned: list[tuple[str, Path, str]] = []
+        try:
+            for idx, safe_url in enumerate(safe_urls):
+                slug = derive_clone_dirname(safe_url)
+                dest = ensure_within(session_dir, session_dir / f"{idx:02d}-{slug}")
+                clone_public_repository(safe_url, dest, self._limits, depth=depth)
+                display_name = slug.replace("--", "/")
+                cloned.append((display_name, dest, safe_url))
+            yield cloned
+        finally:
+            _force_rmtree(session_dir)
+            try:
+                if tmp_parent.is_dir() and not any(tmp_parent.iterdir()):
+                    tmp_parent.rmdir()
+            except OSError:
+                pass
 
     def pull(self, path: str | Path) -> RepositoryInspection:
         """Fast-forward pull the latest commits for a repository without interactive login."""

@@ -261,6 +261,7 @@ export interface MLModelMetadata {
   repository_name: string;
   repository_ids?: string[];
   repository_names?: string[];
+  repository_urls?: string[];
   feature_names: string[];
   metrics: MLModelMetrics;
   label_strategy: string;
@@ -270,6 +271,7 @@ export interface MLModelMetadata {
 export interface MLTrainRequest {
   repository_id?: string;
   repository_ids?: string[];
+  repository_urls?: string[];
   max_commits?: number;
   lookahead_commits?: number;
   algorithm?: 'auto' | 'logistic' | 'random_forest';

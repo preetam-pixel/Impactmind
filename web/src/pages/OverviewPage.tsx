@@ -26,15 +26,33 @@ import {
   fieldClass,
   formatRelative,
   Metric,
+  monoFieldClass,
   PageHeader,
   Panel,
   RiskBadge,
   shortId,
   Skeleton,
+  SlidingTabs,
   StatusBadge,
 } from '../components/ui';
 import { useApiResource } from '../hooks/useApiResource';
 import type { MLModelMetadata, RiskCategory } from '../types/api';
+
+const PRESET_TRAINING_LINKS: { label: string; url: string }[] = [
+  { label: 'pallets/click', url: 'https://github.com/pallets/click.git' },
+  { label: 'encode/httpx', url: 'https://github.com/encode/httpx.git' },
+  { label: 'psf/requests', url: 'https://github.com/psf/requests.git' },
+  { label: 'pallets/flask', url: 'https://github.com/pallets/flask.git' },
+];
+
+function parseTrainingUrls(raw: string): string[] {
+  const seen = new Set<string>();
+  for (const part of raw.split(/[\n,]+/)) {
+    const trimmed = part.trim();
+    if (trimmed) seen.add(trimmed);
+  }
+  return Array.from(seen);
+}
 
 const RISK_ORDER: RiskCategory[] = ['Low', 'Medium', 'High'];
 
@@ -79,6 +97,9 @@ export function OverviewPage() {
   const analyses = useMemo(() => data?.analyses ?? [], [data]);
   const repositories = useMemo(() => data?.repositories ?? [], [data]);
   const [trainedModel, setTrainedModel] = useState<MLModelMetadata | null>(null);
+  const [trainSourceMode, setTrainSourceMode] = useState<'links' | 'repos'>('links');
+  const [trainingUrlsText, setTrainingUrlsText] = useState('');
+  const [maxTrainCommits, setMaxTrainCommits] = useState(120);
   const [selectedTrainRepoIds, setSelectedTrainRepoIds] = useState<string[]>([]);
   const [algorithm, setAlgorithm] = useState<'auto' | 'logistic' | 'random_forest'>('auto');
   const [training, setTraining] = useState(false);
@@ -87,6 +108,8 @@ export function OverviewPage() {
   const [quickUrl, setQuickUrl] = useState('');
   const [quickCloning, setQuickCloning] = useState(false);
   const [quickCloneError, setQuickCloneError] = useState<string | null>(null);
+
+  const parsedTrainingUrls = useMemo(() => parseTrainingUrls(trainingUrlsText), [trainingUrlsText]);
 
   useEffect(() => {
     setTrainedModel(data?.ml.model ?? null);
@@ -98,6 +121,15 @@ export function OverviewPage() {
     }
   }, [repositories, selectedTrainRepoIds.length]);
 
+  function togglePresetLink(url: string) {
+    const existing = parseTrainingUrls(trainingUrlsText);
+    const next = existing.includes(url)
+      ? existing.filter((item) => item !== url)
+      : [...existing, url];
+    setTrainingUrlsText(next.join('\n'));
+    setTrainError(null);
+  }
+
   function toggleTrainRepo(repositoryId: string) {
     setSelectedTrainRepoIds((prev) =>
       prev.includes(repositoryId)
@@ -108,6 +140,29 @@ export function OverviewPage() {
 
   async function onTrainModel(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (trainSourceMode === 'links') {
+      if (parsedTrainingUrls.length === 0) {
+        setTrainError('Paste one or more public Git URLs (one per line) to train from links.');
+        return;
+      }
+      setTraining(true);
+      setTrainError(null);
+      try {
+        const model = await apiClient.trainMlModel({
+          repository_urls: parsedTrainingUrls,
+          max_commits: maxTrainCommits,
+          algorithm,
+        });
+        setTrainedModel(model);
+        notify(`Trained ${model.algorithm} ML model (${model.model_version}) from temporary links.`);
+      } catch (error: unknown) {
+        setTrainError(error instanceof Error ? error.message : 'ML training failed');
+      } finally {
+        setTraining(false);
+      }
+      return;
+    }
+
     if (selectedTrainRepoIds.length === 0) return;
     setTraining(true);
     setTrainError(null);
@@ -491,14 +546,14 @@ export function OverviewPage() {
 
           <Panel
             title="ML risk model"
-            subtitle="Mine commit history from one or more registered Git repositories to train a scikit-learn classifier"
+            subtitle="Train directly from public Git links in a transient sandbox without adding repositories to your project"
             actions={
               <Badge tone={trainedModel ? 'lavender' : 'neutral'}>
                 {trainedModel ? `${trainedModel.algorithm} · v${trainedModel.model_version}` : 'Not trained'}
               </Badge>
             }
           >
-            <div className="grid gap-6 lg:grid-cols-[1.2fr_1fr]">
+            <div className="grid gap-6 lg:grid-cols-[1.1fr_1.1fr]">
               <div>
                 {trainedModel ? (
                   <div className="space-y-3">
@@ -530,88 +585,178 @@ export function OverviewPage() {
                         </p>
                       </div>
                     </div>
-                    <p className="text-xs text-muted">
-                      Trained on{' '}
-                      <span className="font-medium text-ink">
-                        {trainedModel.repository_names?.length
-                          ? trainedModel.repository_names.join(', ')
-                          : trainedModel.repository_name}
-                      </span>{' '}
-                      ({trainedModel.commit_count_scanned} commits scanned ·{' '}
-                      {trainedModel.label_strategy}) {formatRelative(trainedModel.trained_at)}.
-                    </p>
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-muted">
+                      {trainedModel.repository_urls?.length ? (
+                        <Badge tone="mint">Trained via Git links</Badge>
+                      ) : null}
+                      <span>
+                        Trained on{' '}
+                        <span className="font-medium text-ink">
+                          {trainedModel.repository_names?.length
+                            ? trainedModel.repository_names.join(', ')
+                            : trainedModel.repository_name}
+                        </span>{' '}
+                        ({trainedModel.commit_count_scanned} commits scanned ·{' '}
+                        {trainedModel.label_strategy}) {formatRelative(trainedModel.trained_at)}.
+                      </span>
+                    </div>
                   </div>
                 ) : (
                   <p className="text-xs leading-relaxed text-muted">
                     No trained ML artifact found yet. Analyses currently use the deterministic
-                    heuristic scorer. Select one or more repositories on the right to mine
-                    historical commits and train a model.
+                    heuristic scorer. Paste public Git links on the right to mine historical
+                    commits transiently and train a classifier without cluttering your workspace.
                   </p>
                 )}
               </div>
 
               <form onSubmit={onTrainModel} className="space-y-3">
-                <div className="rounded-[12px] border border-line bg-raised p-3">
-                  <div className="flex items-center justify-between text-xs text-muted">
-                    <span>Training repositories ({selectedTrainRepoIds.length} selected)</span>
-                    {repositories.length > 1 ? (
-                      <button
-                        type="button"
-                        disabled={training}
-                        onClick={() =>
-                          setSelectedTrainRepoIds(
-                            selectedTrainRepoIds.length === repositories.length
-                              ? [repositories[0].repository_id]
-                              : repositories.map((repo) => repo.repository_id),
-                          )
-                        }
-                        className="font-medium text-accent transition-colors hover:text-accent-deep disabled:opacity-50"
-                      >
-                        {selectedTrainRepoIds.length === repositories.length
-                          ? 'First only'
-                          : 'Select all'}
-                      </button>
-                    ) : null}
-                  </div>
-                  <div
-                    role="group"
-                    aria-label="Training repositories"
-                    className="mt-2 max-h-28 space-y-1 overflow-y-auto"
-                  >
-                    {repositories.length === 0 ? (
-                      <p className="py-1 text-xs text-muted">No repositories connected</p>
-                    ) : (
-                      repositories.map((repo) => (
-                        <label
-                          key={repo.repository_id}
-                          className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1 text-xs text-ink transition-colors hover:bg-surface"
-                        >
-                          <input
-                            type="checkbox"
-                            checked={selectedTrainRepoIds.includes(repo.repository_id)}
-                            onChange={() => toggleTrainRepo(repo.repository_id)}
-                            disabled={training}
-                            className="h-3.5 w-3.5 rounded border-line-strong accent-accent"
-                          />
-                          <span className="truncate">{repo.display_name}</span>
-                        </label>
-                      ))
-                    )}
-                  </div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <SlidingTabs
+                    ariaLabel="ML training source"
+                    compact
+                    value={trainSourceMode}
+                    onChange={(next) => {
+                      setTrainSourceMode(next);
+                      setTrainError(null);
+                    }}
+                    options={[
+                      { value: 'links', label: 'Git links (temporary)' },
+                      { value: 'repos', label: 'Project repos' },
+                    ]}
+                  />
+                  {trainSourceMode === 'links' ? (
+                    <Badge tone="accent">
+                      {parsedTrainingUrls.length}{' '}
+                      {parsedTrainingUrls.length === 1 ? 'link' : 'links'}
+                    </Badge>
+                  ) : null}
                 </div>
-                <select
-                  aria-label="ML algorithm"
-                  value={algorithm}
-                  onChange={(event) =>
-                    setAlgorithm(event.target.value as 'auto' | 'logistic' | 'random_forest')
-                  }
-                  disabled={training}
-                  className={fieldClass}
-                >
-                  <option value="auto">Auto (best CV)</option>
-                  <option value="logistic">Logistic</option>
-                  <option value="random_forest">Random Forest</option>
-                </select>
+
+                {trainSourceMode === 'links' ? (
+                  <div className="space-y-2.5 rounded-[12px] border border-line bg-raised p-3">
+                    <textarea
+                      aria-label="Training Git repository URLs"
+                      rows={3}
+                      disabled={training}
+                      spellCheck={false}
+                      placeholder={
+                        'https://github.com/pallets/click.git\nhttps://github.com/encode/httpx.git'
+                      }
+                      value={trainingUrlsText}
+                      onChange={(event) => {
+                        setTrainingUrlsText(event.target.value);
+                        setTrainError(null);
+                      }}
+                      className={`${monoFieldClass} min-h-[78px] resize-y`}
+                    />
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] font-medium text-muted">Quick add:</span>
+                      {PRESET_TRAINING_LINKS.map((preset) => {
+                        const active = parsedTrainingUrls.includes(preset.url);
+                        return (
+                          <button
+                            key={preset.url}
+                            type="button"
+                            disabled={training}
+                            onClick={() => togglePresetLink(preset.url)}
+                            className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
+                              active
+                                ? 'border-accent bg-[#EEF3FE] text-accent'
+                                : 'border-line bg-surface text-muted hover:border-line-strong hover:text-ink'
+                            }`}
+                          >
+                            {active ? '✓ ' : '+ '}
+                            {preset.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-muted">
+                      Repos are cloned to a temporary folder for commit mining, then deleted. None
+                      are added to your Repositories list.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="rounded-[12px] border border-line bg-raised p-3">
+                    <div className="flex items-center justify-between text-xs text-muted">
+                      <span>Project repositories ({selectedTrainRepoIds.length} selected)</span>
+                      {repositories.length > 1 ? (
+                        <button
+                          type="button"
+                          disabled={training}
+                          onClick={() =>
+                            setSelectedTrainRepoIds(
+                              selectedTrainRepoIds.length === repositories.length
+                                ? [repositories[0].repository_id]
+                                : repositories.map((repo) => repo.repository_id),
+                            )
+                          }
+                          className="font-medium text-accent transition-colors hover:text-accent-deep disabled:opacity-50"
+                        >
+                          {selectedTrainRepoIds.length === repositories.length
+                            ? 'First only'
+                            : 'Select all'}
+                        </button>
+                      ) : null}
+                    </div>
+                    <div
+                      role="group"
+                      aria-label="Training repositories"
+                      className="mt-2 max-h-28 space-y-1 overflow-y-auto"
+                    >
+                      {repositories.length === 0 ? (
+                        <p className="py-1 text-xs text-muted">No repositories connected</p>
+                      ) : (
+                        repositories.map((repo) => (
+                          <label
+                            key={repo.repository_id}
+                            className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1 text-xs text-ink transition-colors hover:bg-surface"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={selectedTrainRepoIds.includes(repo.repository_id)}
+                              onChange={() => toggleTrainRepo(repo.repository_id)}
+                              disabled={training}
+                              className="h-3.5 w-3.5 rounded border-line-strong accent-accent"
+                            />
+                            <span className="truncate">{repo.display_name}</span>
+                          </label>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid gap-2.5 sm:grid-cols-2">
+                  {trainSourceMode === 'links' ? (
+                    <select
+                      aria-label="Max commits per link"
+                      value={maxTrainCommits}
+                      onChange={(event) => setMaxTrainCommits(Number(event.target.value))}
+                      disabled={training}
+                      className={fieldClass}
+                    >
+                      <option value={60}>60 commits / link (fast)</option>
+                      <option value={120}>120 commits / link</option>
+                      <option value={200}>200 commits / link</option>
+                      <option value={300}>300 commits / link</option>
+                    </select>
+                  ) : null}
+                  <select
+                    aria-label="ML algorithm"
+                    value={algorithm}
+                    onChange={(event) =>
+                      setAlgorithm(event.target.value as 'auto' | 'logistic' | 'random_forest')
+                    }
+                    disabled={training}
+                    className={`${fieldClass} ${trainSourceMode === 'repos' ? 'sm:col-span-2' : ''}`}
+                  >
+                    <option value="auto">Auto (best CV)</option>
+                    <option value="logistic">Logistic</option>
+                    <option value="random_forest">Random Forest</option>
+                  </select>
+                </div>
 
                 {trainError ? (
                   <div
@@ -625,9 +770,22 @@ export function OverviewPage() {
                 <Button
                   type="submit"
                   size="sm"
-                  disabled={selectedTrainRepoIds.length === 0 || training}
+                  disabled={
+                    training ||
+                    (trainSourceMode === 'links'
+                      ? parsedTrainingUrls.length === 0
+                      : selectedTrainRepoIds.length === 0)
+                  }
                 >
-                  {training ? 'Mining & training…' : trainedModel ? 'Retrain ML model' : 'Train ML model'}
+                  {training
+                    ? trainSourceMode === 'links'
+                      ? 'Cloning links & training…'
+                      : 'Mining & training…'
+                    : trainSourceMode === 'links'
+                      ? 'Train from Git links'
+                      : trainedModel
+                        ? 'Retrain ML model'
+                        : 'Train ML model'}
                 </Button>
               </form>
             </div>

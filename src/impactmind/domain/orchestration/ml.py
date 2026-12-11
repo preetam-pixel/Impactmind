@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from sqlalchemy.orm import Session
 
@@ -66,8 +66,9 @@ class MLOrchestrator:
     def train_from_repository(
         self, session: Session, request: MLTrainRequest
     ) -> MLModelMetadata:
-        """Mine consecutive commits across one or more repositories and fit the ML classifier."""
+        """Mine commits from registered repositories and/or temporary Git URLs to train ML."""
         target_ids = request.resolved_repository_ids
+        target_urls = request.resolved_repository_urls
         records = []
         for repo_id in target_ids:
             record = get_repository(session, repo_id)
@@ -78,17 +79,21 @@ class MLOrchestrator:
         combined_labeled: list[tuple[datetime, list[float], int]] = []
         total_commits_scanned = 0
         lookahead = request.lookahead_commits
+        source_names: list[str] = []
+        cloned_urls: list[str] = []
 
-        for record in records:
-            root = Path(record.root_path)
+        total_sources = len(records) + len(target_urls)
+
+        def _mine_into(root: Path, display_name: str) -> None:
+            nonlocal total_commits_scanned
             commits_desc = self._repositories.history(root, limit=request.max_commits + 1)
             if len(commits_desc) < 2:
-                if len(records) == 1:
+                if total_sources == 1:
                     raise InsufficientTrainingDataError(
-                        f"Repository '{record.display_name}' only has {len(commits_desc)} commits; "
+                        f"Repository '{display_name}' only has {len(commits_desc)} commits; "
                         "need at least 17 commits to mine and split chronologically."
                     )
-                continue
+                return
 
             total_commits_scanned += len(commits_desc)
             commits = list(reversed(commits_desc))
@@ -168,22 +173,41 @@ class MLOrchestrator:
                 )
                 combined_labeled.append((sample.authored_at, sample.vector, 1 if risky else 0))
 
+        for record in records:
+            source_names.append(record.display_name)
+            _mine_into(Path(record.root_path), record.display_name)
+
+        if target_urls:
+            with self._repositories.clone_temporary(
+                target_urls, depth=request.max_commits + 1
+            ) as cloned_repos:
+                for display_name, temp_root, safe_url in cloned_repos:
+                    source_names.append(display_name)
+                    cloned_urls.append(safe_url)
+                    _mine_into(temp_root, display_name)
+
         combined_labeled.sort(key=lambda item: item[0])
         rows = [item[1] for item in combined_labeled]
         labels = [item[2] for item in combined_labeled]
 
         repo_ids = tuple(UUID(record.id) for record in records)
-        repo_names = tuple(record.display_name for record in records)
+        primary_id = (
+            repo_ids[0]
+            if repo_ids
+            else uuid5(NAMESPACE_URL, "|".join(cloned_urls))
+        )
+        repo_names = tuple(source_names)
         combined_name = repo_names[0] if len(repo_names) == 1 else " + ".join(repo_names)
 
         return train_and_save_model(
             rows=rows,
             labels=labels,
             model_dir=self._settings.model_dir,
-            repository_id=repo_ids[0],
+            repository_id=primary_id,
             repository_name=combined_name,
             repository_ids=repo_ids,
             repository_names=repo_names,
+            repository_urls=tuple(cloned_urls),
             commit_count_scanned=max(1, total_commits_scanned),
             label_strategy=f"szz_lookahead_{lookahead}_fix_commits",
             algorithm=request.algorithm,
