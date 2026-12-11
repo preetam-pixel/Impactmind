@@ -572,7 +572,7 @@ export function DependencyGraphPanel({ result }: { result: AnalysisResult }) {
               aria-label="Filter graph relations"
               value={relationFilter}
               onChange={(event) => setRelationFilter(event.target.value)}
-              className="rounded-[10px] border border-line bg-surface px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none"
+              className="rounded-[10px] border border-line bg-surface px-2.5 py-1.5 text-xs text-ink focus:border-accent focus-visible:ring-2 focus-visible:ring-accent/40"
             >
               {relations.map((rel) => (
                 <option key={rel} value={rel}>

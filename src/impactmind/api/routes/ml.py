@@ -8,7 +8,12 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
 from impactmind.api.deps import MLOrchestrator, get_db_session, get_ml_orchestrator
-from impactmind.contracts.ml import MLModelMetadata, MLModelStatusResponse, MLTrainRequest
+from impactmind.contracts.ml import (
+    MLModelMetadata,
+    MLModelStatusResponse,
+    MLTrainingProgress,
+    MLTrainRequest,
+)
 
 router = APIRouter(prefix="/ml", tags=["ml"])
 
@@ -19,6 +24,14 @@ def ml_status(
 ) -> MLModelStatusResponse:
     """Return whether a trained ML risk model is available and its metrics."""
     return ml.status()
+
+
+@router.get("/progress", response_model=MLTrainingProgress)
+def ml_training_progress(
+    ml: Annotated[MLOrchestrator, Depends(get_ml_orchestrator)],
+) -> MLTrainingProgress:
+    """Return live progress for any in-flight or recent ML training run."""
+    return ml.progress()
 
 
 @router.post("/train", response_model=MLModelMetadata)

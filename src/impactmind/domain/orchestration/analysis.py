@@ -12,7 +12,6 @@ from uuid import UUID, uuid4
 from sqlalchemy.orm import Session, sessionmaker
 
 from impactmind.contracts.analysis import AnalysisResult, AnalysisSummary
-from impactmind.contracts.changes import FileChange
 from impactmind.contracts.api import (
     AnalysisCreatedResponse,
     AnalysisStatusResponse,
@@ -22,6 +21,7 @@ from impactmind.contracts.api import (
     RepositoryFileResponse,
     RepositoryResponse,
 )
+from impactmind.contracts.changes import FileChange
 from impactmind.contracts.common import (
     AnalysisStatus,
     ComparisonKind,
@@ -39,7 +39,7 @@ from impactmind.contracts.features import FeatureContext, FeatureSet
 from impactmind.contracts.repository import CommitRef
 from impactmind.contracts.symbols import ParseResult, SymbolRef
 from impactmind.core.config import Settings
-from impactmind.core.constants import IGNORED_DIRECTORIES
+from impactmind.core.constants import IGNORED_DIRECTORIES, LANGUAGE_BY_EXTENSION
 from impactmind.core.errors import (
     AnalysisNotFoundError,
     AnalysisNotReadyError,
@@ -47,8 +47,8 @@ from impactmind.core.errors import (
     ModelArtifactError,
     RepositoryNotFoundError,
 )
-from impactmind.core.logging import get_logger
 from impactmind.core.limits import enforce_size
+from impactmind.core.logging import get_logger
 from impactmind.core.security import validate_ref_string, validate_relative_repo_path
 from impactmind.domain.changes.service import ChangeService
 from impactmind.domain.features.complexity import average_complexity, python_cyclomatic_complexity
@@ -68,13 +68,15 @@ from impactmind.infra.db.repositories import (
     analysis_run_to_status,
     create_analysis_run,
     delete_analysis_run,
-    delete_repository as delete_repository_record,
     get_analysis_run,
     get_repository,
     list_analysis_runs,
     list_repositories,
     load_analysis_result,
     update_analysis_run,
+)
+from impactmind.infra.db.repositories import (
+    delete_repository as delete_repository_record,
 )
 from impactmind.ml.pipeline import MLPredictor
 
@@ -92,7 +94,11 @@ def extract_touched_lines(change: FileChange) -> set[int]:
             touched.add(line.new_line)
         elif line.kind == "deleted":
             prev_line = next(
-                (hunks[j].new_line for j in range(idx - 1, -1, -1) if hunks[j].new_line is not None),
+                (
+                    hunks[j].new_line
+                    for j in range(idx - 1, -1, -1)
+                    if hunks[j].new_line is not None
+                ),
                 None,
             )
             next_line = next(
@@ -116,7 +122,7 @@ def match_changed_symbols(
     changed_files: tuple[FileChange, ...],
     parse_results: tuple[ParseResult, ...],
 ) -> tuple[tuple[SymbolRef, ...], tuple[str, ...]]:
-    """Match diff hunk lines against symbol line spans, falling back to file level only when needed."""
+    """Match diff hunk lines to symbol spans, falling back to file level when needed."""
     symbols_by_file: dict[str, tuple[SymbolRef, ...]] = {
         parsed.file_path: parsed.symbols for parsed in parse_results
     }
@@ -485,7 +491,16 @@ class AnalysisOrchestrator:
         base_ref, target_ref = resolved.base, resolved.target
 
         with self._stage(timings, "parse"):
-            sources = dict(self._collect_sources(root))
+            if record.comparison_kind == ComparisonKind.COMMITS.value and target_ref is not None:
+                sources = self._repositories.collect_sources_at_ref(
+                    root,
+                    target_ref.sha,
+                    extensions=tuple(LANGUAGE_BY_EXTENSION),
+                    max_files=self._settings.max_graph_nodes,
+                    allowed_roots=allowed_roots,
+                )
+            else:
+                sources = dict(self._collect_sources(root))
             for rel_path, new_content in (proposed_overrides or {}).items():
                 if self._parsing.supports(rel_path):
                     sources[rel_path] = new_content
@@ -519,7 +534,9 @@ class AnalysisOrchestrator:
                 if target_ref is not None
                 else (base_ref.sha if base_ref is not None else "HEAD")
             )
-            prior_entries = self._repositories.read_commit_file_log(root, ref=history_ref, limit=250)
+            prior_entries = self._repositories.read_commit_file_log(
+                root, ref=history_ref, limit=250
+            )
             if target_ref is not None:
                 prior_entries = tuple(
                     entry for entry in prior_entries if entry[0] != target_ref.sha
@@ -556,7 +573,9 @@ class AnalysisOrchestrator:
                             Warning(
                                 code="ML_FALLBACK",
                                 severity=Severity.WARNING,
-                                message=f"ML prediction failed ({exc.message}); heuristic mode used.",
+                                message=(
+                                    f"ML prediction failed ({exc.message}); heuristic mode used."
+                                ),
                                 component="risk",
                             )
                         )

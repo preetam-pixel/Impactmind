@@ -277,6 +277,28 @@ export interface MLTrainRequest {
   algorithm?: 'auto' | 'logistic' | 'random_forest';
 }
 
+export type MLTrainingStage =
+  | 'idle'
+  | 'cloning'
+  | 'mining'
+  | 'evaluating'
+  | 'saving'
+  | 'succeeded'
+  | 'failed';
+
+export interface MLTrainingProgress {
+  active: boolean;
+  stage: MLTrainingStage;
+  progress_percent: number;
+  message: string;
+  current_source: string | null;
+  completed_sources: number;
+  total_sources: number;
+  current_commit: number;
+  total_commits: number;
+  updated_at: string;
+}
+
 export interface MLModelStatusResponse {
   available: boolean;
   model: MLModelMetadata | null;

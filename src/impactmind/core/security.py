@@ -145,7 +145,9 @@ def validate_relative_repo_path(raw_path: str) -> str:
         raise InvalidReferenceError("File path must be a relative path inside the repository")
     parts = [part for part in text.split("/") if part]
     if not parts or any(part in {".", "..", ".git"} for part in parts):
-        raise InvalidReferenceError("File path contains forbidden traversal or Git metadata segments")
+        raise InvalidReferenceError(
+            "File path contains forbidden traversal or Git metadata segments"
+        )
     return "/".join(parts)
 
 

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { apiClient } from '../api/client';
 import {
@@ -36,7 +36,7 @@ import {
   StatusBadge,
 } from '../components/ui';
 import { useApiResource } from '../hooks/useApiResource';
-import type { MLModelMetadata, RiskCategory } from '../types/api';
+import type { MLModelMetadata, MLTrainingProgress, RiskCategory } from '../types/api';
 
 const PRESET_TRAINING_LINKS: { label: string; url: string }[] = [
   { label: 'pallets/click', url: 'https://github.com/pallets/click.git' },
@@ -103,6 +103,8 @@ export function OverviewPage() {
   const [selectedTrainRepoIds, setSelectedTrainRepoIds] = useState<string[]>([]);
   const [algorithm, setAlgorithm] = useState<'auto' | 'logistic' | 'random_forest'>('auto');
   const [training, setTraining] = useState(false);
+  const [trainProgress, setTrainProgress] = useState<MLTrainingProgress | null>(null);
+  const trainingRef = useRef(false);
   const [trainError, setTrainError] = useState<string | null>(null);
   const [guideOpen, setGuideOpen] = useState<boolean | null>(null);
   const [quickUrl, setQuickUrl] = useState('');
@@ -120,6 +122,31 @@ export function OverviewPage() {
       setSelectedTrainRepoIds([repositories[0].repository_id]);
     }
   }, [repositories, selectedTrainRepoIds.length]);
+
+  useEffect(() => {
+    if (!training) return;
+    let active = true;
+    const poll = async () => {
+      try {
+        const snapshot = await apiClient.getMlProgress();
+        if (active && trainingRef.current && snapshot && snapshot.stage !== 'idle') {
+          setTrainProgress((prev) =>
+            prev && snapshot.progress_percent < prev.progress_percent && snapshot.stage !== 'failed'
+              ? prev
+              : snapshot,
+          );
+        }
+      } catch {
+        // Keep the local indeterminate/last state if a poll fails transiently.
+      }
+    };
+    void poll();
+    const timer = setInterval(() => void poll(), 350);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [training]);
 
   function togglePresetLink(url: string) {
     const existing = parseTrainingUrls(trainingUrlsText);
@@ -145,38 +172,96 @@ export function OverviewPage() {
         setTrainError('Paste one or more public Git URLs (one per line) to train from links.');
         return;
       }
+      trainingRef.current = true;
       setTraining(true);
       setTrainError(null);
+      setTrainProgress({
+        active: true,
+        stage: 'cloning',
+        progress_percent: 4,
+        message: `Cloning ${parsedTrainingUrls.length} repository link(s) into temporary sandbox…`,
+        current_source: null,
+        completed_sources: 0,
+        total_sources: parsedTrainingUrls.length,
+        current_commit: 0,
+        total_commits: 0,
+        updated_at: new Date().toISOString(),
+      });
       try {
         const model = await apiClient.trainMlModel({
           repository_urls: parsedTrainingUrls,
           max_commits: maxTrainCommits,
           algorithm,
         });
+        trainingRef.current = false;
         setTrainedModel(model);
+        setTrainProgress({
+          active: false,
+          stage: 'succeeded',
+          progress_percent: 100,
+          message: `Trained ${model.algorithm} model (v${model.model_version})`,
+          current_source: model.repository_name,
+          completed_sources: parsedTrainingUrls.length,
+          total_sources: parsedTrainingUrls.length,
+          current_commit: model.commit_count_scanned,
+          total_commits: model.commit_count_scanned,
+          updated_at: new Date().toISOString(),
+        });
         notify(`Trained ${model.algorithm} ML model (${model.model_version}) from temporary links.`);
       } catch (error: unknown) {
+        trainingRef.current = false;
         setTrainError(error instanceof Error ? error.message : 'ML training failed');
+        setTrainProgress(null);
       } finally {
+        trainingRef.current = false;
         setTraining(false);
       }
       return;
     }
 
     if (selectedTrainRepoIds.length === 0) return;
+    trainingRef.current = true;
     setTraining(true);
     setTrainError(null);
+    setTrainProgress({
+      active: true,
+      stage: 'mining',
+      progress_percent: 6,
+      message: `Mining commit history across ${selectedTrainRepoIds.length} repository(ies)…`,
+      current_source: null,
+      completed_sources: 0,
+      total_sources: selectedTrainRepoIds.length,
+      current_commit: 0,
+      total_commits: 0,
+      updated_at: new Date().toISOString(),
+    });
     try {
       const payload =
         selectedTrainRepoIds.length === 1
           ? { repository_id: selectedTrainRepoIds[0], algorithm }
           : { repository_ids: selectedTrainRepoIds, algorithm };
       const model = await apiClient.trainMlModel(payload);
+      trainingRef.current = false;
       setTrainedModel(model);
+      setTrainProgress({
+        active: false,
+        stage: 'succeeded',
+        progress_percent: 100,
+        message: `Trained ${model.algorithm} model (v${model.model_version})`,
+        current_source: model.repository_name,
+        completed_sources: selectedTrainRepoIds.length,
+        total_sources: selectedTrainRepoIds.length,
+        current_commit: model.commit_count_scanned,
+        total_commits: model.commit_count_scanned,
+        updated_at: new Date().toISOString(),
+      });
       notify(`Trained ${model.algorithm} ML model (${model.model_version}).`);
     } catch (error: unknown) {
+      trainingRef.current = false;
       setTrainError(error instanceof Error ? error.message : 'ML training failed');
+      setTrainProgress(null);
     } finally {
+      trainingRef.current = false;
       setTraining(false);
     }
   }
@@ -757,6 +842,68 @@ export function OverviewPage() {
                     <option value="random_forest">Random Forest</option>
                   </select>
                 </div>
+
+                {training || trainProgress ? (
+                  <div
+                    role="status"
+                    aria-label="ML training progress"
+                    className="animate-rise rounded-[12px] border border-line bg-raised p-3.5"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="flex items-center gap-2 font-medium text-ink">
+                        <Dot
+                          tone={trainProgress?.stage === 'succeeded' ? 'success' : 'accent'}
+                          pulse={training}
+                        />
+                        <span className="capitalize">
+                          {trainProgress?.stage === 'cloning'
+                            ? 'Cloning links'
+                            : trainProgress?.stage === 'mining'
+                              ? 'Mining commits'
+                              : trainProgress?.stage === 'evaluating'
+                                ? 'Fitting model'
+                                : trainProgress?.stage === 'succeeded'
+                                  ? 'Training complete'
+                                  : 'Training'}
+                        </span>
+                      </span>
+                      <span className="font-mono font-semibold text-accent tabular-nums">
+                        {trainProgress?.progress_percent ?? 0}%
+                      </span>
+                    </div>
+
+                    <div
+                      role="progressbar"
+                      aria-label="ML model training progress"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={trainProgress?.progress_percent ?? 0}
+                      className="mt-2.5 h-2.5 w-full overflow-hidden rounded-full bg-sidebar"
+                    >
+                      <div
+                        className={`h-full rounded-full transition-[width] duration-300 ease-out ${
+                          trainProgress?.stage === 'succeeded'
+                            ? 'bg-risk-low'
+                            : 'bg-gradient-to-r from-[#557DEB] via-[#8EB8F5] to-[#B6A6F5]'
+                        }`}
+                        style={{
+                          width: `${Math.max(4, trainProgress?.progress_percent ?? 0)}%`,
+                        }}
+                      />
+                    </div>
+
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted">
+                      <span className="min-w-0 truncate">
+                        {trainProgress?.message ?? 'Preparing training pipeline…'}
+                      </span>
+                      {trainProgress && trainProgress.total_sources > 0 ? (
+                        <span className="shrink-0 font-mono tabular-nums">
+                          repo {Math.min(trainProgress.completed_sources + (training ? 1 : 0), trainProgress.total_sources)}/{trainProgress.total_sources}
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+                ) : null}
 
                 {trainError ? (
                   <div

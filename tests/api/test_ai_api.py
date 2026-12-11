@@ -273,4 +273,36 @@ def test_ai_explanation_and_chat_persist_and_clear_in_sqlite(
     assert after_clear.status_code == 200
     assert after_clear.json()["messages"] == []
     # Clearing chat leaves the saved explanation intact.
-    assert client.get(f"/api/v1/analyses/{analysis_id}/explanation").json()["summary"] == "Persisted summary."
+    saved = client.get(f"/api/v1/analyses/{analysis_id}/explanation").json()
+    assert saved["summary"] == "Persisted summary."
+
+
+def test_gemini_filters_out_thought_parts() -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"text": "Internal reasoning should not leak.", "thought": True},
+                                {"text": "Final ", "thought": False},
+                                {"text": "answer."},
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    client = ChatCompletionClient(
+        base_url="https://generativelanguage.googleapis.com/v1beta",
+        api_key="gem-key",
+        model="gemini-2.5-flash",
+        timeout_seconds=10,
+        provider="gemini",
+        transport=httpx.MockTransport(handler),
+    )
+    reply = client.complete([{"role": "user", "content": "Explain risk"}])
+    assert reply == "Final answer."

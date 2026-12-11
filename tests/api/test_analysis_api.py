@@ -306,3 +306,31 @@ def test_repository_files_and_pre_commit_analysis_api(
     payload = result.json()
     assert payload["comparison_kind"] == "proposed_files"
     assert any(item["path"] == "pkg/precommit_helper.py" for item in payload["changed_files"])
+
+
+def test_fresh_app_import_and_report_downloads(
+    settings: Settings, sample_repository: tuple[Path, str, str]
+) -> None:
+    from impactmind.api.main import create_app
+    from impactmind.reports.builder import build_csv, build_json
+
+    assert callable(build_csv) and callable(build_json)
+    root, base, target = sample_repository
+    fresh_app = create_app(settings)
+    with TestClient(fresh_app) as fresh_client:
+        repo_id = _register(fresh_client, root)
+        created = _analyse(fresh_client, repo_id, base, target)
+        analysis_id = str(created["analysis_id"])
+
+        json_resp = fresh_client.get(f"/api/v1/analyses/{analysis_id}/report?format=json")
+        assert json_resp.status_code == 200
+        assert json_resp.headers["content-type"].startswith("application/json")
+        assert f'filename="analysis-{analysis_id}.json"' in json_resp.headers["content-disposition"]
+        assert json_resp.json()["analysis_id"] == analysis_id
+
+        csv_resp = fresh_client.get(f"/api/v1/analyses/{analysis_id}/report?format=csv")
+        assert csv_resp.status_code == 200
+        assert csv_resp.headers["content-type"].startswith("text/csv")
+        assert f'filename="analysis-{analysis_id}.csv"' in csv_resp.headers["content-disposition"]
+        assert "section,key,value" in csv_resp.text
+        assert analysis_id in csv_resp.text

@@ -98,7 +98,9 @@ class ChatCompletionClient:
         try:
             parts = payload["candidates"][0]["content"]["parts"]
             text = "".join(
-                str(part.get("text", "")) for part in parts if isinstance(part, dict)
+                str(part.get("text", ""))
+                for part in parts
+                if isinstance(part, dict) and part.get("thought") is not True
             )
         except (KeyError, IndexError, TypeError) as exc:
             raise AIProviderError(

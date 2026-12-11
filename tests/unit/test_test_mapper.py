@@ -159,3 +159,44 @@ def test_mapping_is_deterministic_and_never_claims_execution(tmp_path: Path) -> 
         assert recommendation.executed is False
         assert recommendation.execution_result is None
         assert all(isinstance(item, EvidenceRef) for item in recommendation.evidence)
+
+
+def test_package_token_does_not_cause_false_direct_matches(tmp_path: Path) -> None:
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "other").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "pkg" / "alpha.py").write_text("def alpha_fn():\n    return 1\n", encoding="utf-8")
+    (tmp_path / "pkg" / "beta.py").write_text("def beta_fn():\n    return 2\n", encoding="utf-8")
+    (tmp_path / "pkg" / "utils.py").write_text("def util_fn():\n    return 3\n", encoding="utf-8")
+    (tmp_path / "other" / "utils.py").write_text(
+        "def other_util():\n    return 4\n", encoding="utf-8"
+    )
+
+    (tmp_path / "tests" / "test_alpha.py").write_text(
+        "from pkg.alpha import alpha_fn\n\ndef test_alpha():\n    assert alpha_fn() == 1\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "test_beta.py").write_text(
+        "from pkg.beta import beta_fn\n\ndef test_beta():\n    assert beta_fn() == 2\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "test_pkg_init.py").write_text(
+        "from pkg import beta\n\ndef test_pkg_init():\n    assert beta is not None\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "test_other_utils.py").write_text(
+        "from other.utils import other_util\n\n"
+        "def test_other_utils():\n    assert other_util() == 4\n",
+        encoding="utf-8",
+    )
+
+    discovered = discover_tests(tmp_path)
+
+    outcome_alpha = map_tests_to_changes(discovered, changed_files=(file_change("pkg/alpha.py"),))
+    assert [item.path for item in outcome_alpha.recommendations] == ["tests/test_alpha.py"]
+    assert outcome_alpha.recommendations[0].tier == RecommendationTier.DIRECT
+    assert outcome_alpha.recommendations[0].confidence == Confidence.CONFIRMED
+
+    outcome_utils = map_tests_to_changes(discovered, changed_files=(file_change("pkg/utils.py"),))
+    assert outcome_utils.recommendations == ()

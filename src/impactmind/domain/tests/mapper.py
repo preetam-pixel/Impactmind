@@ -26,13 +26,17 @@ _TOKEN_SPLIT = re.compile(r"[^A-Za-z0-9]+")
 _GENERIC_TOKENS = frozenset(
     {
         "__init__",
+        "base",
+        "common",
         "cs",
         "go",
+        "helpers",
         "index",
         "java",
         "js",
         "jsx",
         "lib",
+        "main",
         "php",
         "py",
         "spec",
@@ -42,6 +46,8 @@ _GENERIC_TOKENS = frozenset(
         "tests",
         "ts",
         "tsx",
+        "util",
+        "utils",
     }
 )
 _TIER_ORDER = {
@@ -68,6 +74,8 @@ class CodeTarget:
     names: frozenset[str]
     paths: frozenset[str]
     kind: str
+    qualified_modules: frozenset[str] = frozenset()
+    leaf_modules: frozenset[str] = frozenset()
 
     @property
     def label(self) -> str:
@@ -98,10 +106,81 @@ def _tokens(value: str) -> frozenset[str]:
     return frozenset(part for part in parts if part not in _GENERIC_TOKENS and len(part) >= 2)
 
 
+def _file_stem(path: str) -> str:
+    """Return the filename without directory prefix or extension."""
+    filename = path.replace("\\", "/").rsplit("/", 1)[-1]
+    if "." in filename:
+        return filename.rsplit(".", 1)[0]
+    return filename
+
+
+def _module_leaf_tokens(path: str) -> frozenset[str]:
+    """Tokens derived only from the file stem, never parent package directories."""
+    stem = _file_stem(path)
+    if stem.lower() in _GENERIC_TOKENS:
+        return frozenset()
+    return _tokens(stem)
+
+
+def _module_import_candidates(path: str) -> tuple[frozenset[str], frozenset[str]]:
+    """Return ``(qualified_modules, leaf_modules)`` for a repository relative path."""
+    normalised = path.replace("\\", "/").strip("/")
+    if not normalised:
+        return frozenset(), frozenset()
+    parts = [part for part in normalised.split("/") if part]
+    if not parts:
+        return frozenset(), frozenset()
+    last = parts[-1]
+    if "." in last:
+        parts[-1] = last.rsplit(".", 1)[0]
+    if parts and parts[-1] == "__init__":
+        parts = parts[:-1]
+    if not parts:
+        return frozenset(), frozenset()
+
+    lowered = [part.lower() for part in parts]
+    qualified: set[str] = set()
+    for start in range(len(lowered)):
+        suffix = lowered[start:]
+        if len(suffix) >= 2:
+            qualified.add(".".join(suffix))
+
+    leaf_set: set[str] = set()
+    leaf = lowered[-1]
+    if leaf not in _GENERIC_TOKENS:
+        leaf_set.add(leaf)
+    if len(lowered) == 1 and leaf not in _GENERIC_TOKENS:
+        qualified.add(leaf)
+    return frozenset(qualified), frozenset(leaf_set)
+
+
+def _normalise_import(raw_import: str) -> str:
+    cleaned = raw_import.strip().replace("\\", "/").replace("/", ".").strip(".")
+    for ext in (".py", ".ts", ".tsx", ".js", ".jsx"):
+        if cleaned.lower().endswith(ext):
+            cleaned = cleaned[: -len(ext)]
+            break
+    return cleaned.strip(".").lower()
+
+
+def _import_matches_target(imported: str, target: CodeTarget) -> bool:
+    norm = _normalise_import(imported)
+    if not norm:
+        return False
+    if "." in norm:
+        return norm in target.qualified_modules
+    return norm in target.leaf_modules or norm in target.qualified_modules
+
+
 def _reference_tokens(test: DiscoveredTest) -> frozenset[str]:
     values: set[str] = set()
-    for value in (*test.imports, *test.symbols, test.module_name, *test.test_names):
+    for value in (*test.symbols, test.module_name, *test.test_names):
         values.update(_tokens(value))
+    for imported in test.imports:
+        norm = _normalise_import(imported)
+        if norm:
+            leaf = norm.rsplit(".", 1)[-1]
+            values.update(_tokens(leaf))
     return frozenset(values)
 
 
@@ -114,32 +193,48 @@ def build_targets(
     targets: dict[str, CodeTarget] = {}
     for change in changed_files:
         paths = {change.path}
-        names = _tokens(change.path)
+        names = set(_module_leaf_tokens(change.path))
+        qualified, leaves = _module_import_candidates(change.path)
+        qualified_set = set(qualified)
+        leaf_set = set(leaves)
         if change.old_path:
             paths.add(change.old_path)
-            names |= _tokens(change.old_path)
+            names |= _module_leaf_tokens(change.old_path)
+            old_q, old_l = _module_import_candidates(change.old_path)
+            qualified_set |= old_q
+            leaf_set |= old_l
         targets[f"file:{change.path}"] = CodeTarget(
             key=f"file:{change.path}",
             identifier=change.path,
             names=frozenset(names),
             paths=frozenset(paths),
             kind="file",
+            qualified_modules=frozenset(qualified_set),
+            leaf_modules=frozenset(leaf_set),
         )
     for symbol in changed_symbols:
+        qualified, leaves = _module_import_candidates(symbol.file_path)
+        leaf_symbol = symbol.name.rsplit(".", 1)[-1]
         targets[f"symbol:{symbol.symbol_id}"] = CodeTarget(
             key=f"symbol:{symbol.symbol_id}",
             identifier=symbol.symbol_id,
-            names=_tokens(symbol.name) | _tokens(symbol.qualified_name),
+            names=_tokens(leaf_symbol),
             paths=frozenset({symbol.file_path}),
             kind="symbol",
+            qualified_modules=qualified,
+            leaf_modules=leaves,
         )
     for item in impacted:
+        qualified, leaves = _module_import_candidates(item.file_path)
+        leaf_label = item.component_label.rsplit(".", 1)[-1]
         targets[f"impact:{item.component_id}"] = CodeTarget(
             key=f"impact:{item.component_id}",
             identifier=item.component_id,
-            names=_tokens(item.component_label) | _tokens(item.file_path),
+            names=_tokens(leaf_label) | _module_leaf_tokens(item.file_path),
             paths=frozenset({item.file_path}),
             kind="impact",
+            qualified_modules=qualified,
+            leaf_modules=leaves,
         )
     return tuple(sorted(targets.values(), key=lambda target: target.key))
 
@@ -159,7 +254,10 @@ def _graph_distances(
     sources = [
         node.node_id
         for node in snapshot.nodes
-        if (_tokens(node.label) | _tokens(node.file_path)) & reference_tokens
+        if (
+            _tokens(node.label.rsplit(".", 1)[-1]) | _module_leaf_tokens(node.file_path)
+        )
+        & reference_tokens
     ]
     if not sources:
         return {}
@@ -209,9 +307,9 @@ def _matches_for_test(
     matches: list[TestMatch] = []
     reference_tokens = _reference_tokens(test)
 
-    if target.kind in {"file", "symbol"}:
+    if target.kind == "file":
         for imported in test.imports:
-            if _tokens(imported) & target.names:
+            if _import_matches_target(imported, target):
                 matches.append(
                     TestMatch(
                         target=target,

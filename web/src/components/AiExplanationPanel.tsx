@@ -1,7 +1,9 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { apiClient } from '../api/client';
 import type { AIChatMessage, AIExplanation } from '../types/api';
 import { Badge, Button, ErrorNote, fieldClass, formatDate, Panel } from './ui';
+
+const MAX_CHAT_MESSAGES = 20;
 
 const QUICK_PROMPTS = [
   'Why is the risk score at this level?',
@@ -25,11 +27,23 @@ export function AiExplanationPanel({ analysisId }: { analysisId: string }) {
   const [chatLoading, setChatLoading] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
 
+  const activeAnalysisIdRef = useRef(analysisId);
+  activeAnalysisIdRef.current = analysisId;
+  const explainAbortRef = useRef<AbortController | null>(null);
+  const chatAbortRef = useRef<AbortController | null>(null);
+
   useEffect(() => {
     const controller = new AbortController();
+    explainAbortRef.current?.abort();
+    chatAbortRef.current?.abort();
+    explainAbortRef.current = null;
+    chatAbortRef.current = null;
+
     setExplanation(null);
+    setLoading(false);
     setMessages([]);
     setChatModel(null);
+    setChatLoading(false);
     setError(null);
     setChatError(null);
 
@@ -37,7 +51,7 @@ export function AiExplanationPanel({ analysisId }: { analysisId: string }) {
       apiClient.getAiExplanation(analysisId, controller.signal),
       apiClient.getAiChatHistory(analysisId, controller.signal),
     ]).then(([expResult, chatResult]) => {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || activeAnalysisIdRef.current !== analysisId) return;
       if (expResult.status === 'fulfilled' && expResult.value) {
         setExplanation(expResult.value);
       }
@@ -47,46 +61,87 @@ export function AiExplanationPanel({ analysisId }: { analysisId: string }) {
       }
     });
 
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      explainAbortRef.current?.abort();
+      chatAbortRef.current?.abort();
+    };
   }, [analysisId]);
 
   async function generate() {
+    explainAbortRef.current?.abort();
+    const controller = new AbortController();
+    explainAbortRef.current = controller;
+    const requestAnalysisId = analysisId;
+
     setLoading(true);
     setError(null);
     try {
-      setExplanation(await apiClient.generateAiExplanation(analysisId));
+      const result = await apiClient.generateAiExplanation(requestAnalysisId, controller.signal);
+      if (controller.signal.aborted || activeAnalysisIdRef.current !== requestAnalysisId) return;
+      setExplanation(result);
     } catch (reason: unknown) {
+      if (controller.signal.aborted || activeAnalysisIdRef.current !== requestAnalysisId) return;
       setError(messageOf(reason, 'Could not generate the AI explanation.'));
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted && activeAnalysisIdRef.current === requestAnalysisId) {
+        setLoading(false);
+      }
     }
   }
 
-  async function sendQuestion(question: string) {
+  async function sendQuestion(question: string, options?: { fromInput?: boolean }) {
+    const fromInput = options?.fromInput ?? false;
     const trimmed = question.trim();
     if (!trimmed || chatLoading) return;
-    const nextHistory: AIChatMessage[] = [...messages, { role: 'user', content: trimmed }];
+
+    chatAbortRef.current?.abort();
+    const controller = new AbortController();
+    chatAbortRef.current = controller;
+    const requestAnalysisId = analysisId;
+
+    const previousMessages = messages;
+    const nextHistory: AIChatMessage[] = [...previousMessages, { role: 'user', content: trimmed }];
+    const outgoing = nextHistory.slice(-MAX_CHAT_MESSAGES);
+
     setMessages(nextHistory);
-    setDraft('');
+    if (fromInput) {
+      setDraft('');
+    }
     setChatLoading(true);
     setChatError(null);
     try {
-      const response = await apiClient.chatAboutAnalysis(analysisId, { messages: nextHistory });
+      const response = await apiClient.chatAboutAnalysis(
+        requestAnalysisId,
+        { messages: outgoing },
+        controller.signal,
+      );
+      if (controller.signal.aborted || activeAnalysisIdRef.current !== requestAnalysisId) return;
       setMessages([...nextHistory, { role: 'assistant', content: response.reply }]);
       setChatModel(response.model);
     } catch (reason: unknown) {
+      if (controller.signal.aborted || activeAnalysisIdRef.current !== requestAnalysisId) return;
+      setMessages(previousMessages);
+      if (fromInput) {
+        setDraft((current) => current || trimmed);
+      }
       setChatError(messageOf(reason, 'Could not get a chat reply from the AI provider.'));
     } finally {
-      setChatLoading(false);
+      if (!controller.signal.aborted && activeAnalysisIdRef.current === requestAnalysisId) {
+        setChatLoading(false);
+      }
     }
   }
 
   async function clearChat() {
+    chatAbortRef.current?.abort();
+    const requestAnalysisId = analysisId;
     setMessages([]);
     setChatModel(null);
+    setChatLoading(false);
     setChatError(null);
     try {
-      await apiClient.clearAiChatHistory(analysisId);
+      await apiClient.clearAiChatHistory(requestAnalysisId);
     } catch {
       // Non-fatal: local state is already cleared.
     }
@@ -94,7 +149,7 @@ export function AiExplanationPanel({ analysisId }: { analysisId: string }) {
 
   function onChatSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    void sendQuestion(draft);
+    void sendQuestion(draft, { fromInput: true });
   }
 
   const sections = explanation
@@ -178,7 +233,7 @@ export function AiExplanationPanel({ analysisId }: { analysisId: string }) {
                   type="button"
                   disabled={chatLoading}
                   onClick={() => void sendQuestion(prompt)}
-                  className="rounded-full border border-line bg-raised px-3 py-1 text-xs font-medium text-ink transition-colors hover:border-accent hover:text-accent disabled:opacity-50"
+                  className="rounded-full border border-line bg-raised px-3 py-1 text-xs font-medium text-ink transition-colors hover:border-accent hover:text-accent focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-50"
                 >
                   {prompt}
                 </button>

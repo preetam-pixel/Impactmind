@@ -154,7 +154,7 @@ export function HistoryPage() {
                 value={risk}
                 onChange={(event) => setRisk(event.target.value as RiskFilter)}
                 aria-label="Filter by risk"
-                className="h-8 rounded-[10px] border border-line bg-surface px-2.5 text-xs text-ink focus:border-accent focus:outline-none"
+                className="h-8 rounded-[10px] border border-line bg-surface px-2.5 text-xs text-ink focus:border-accent focus-visible:ring-2 focus-visible:ring-accent/40"
               >
                 {RISK_FILTERS.map((value) => (
                   <option key={value} value={value}>
@@ -168,7 +168,7 @@ export function HistoryPage() {
               value={order}
               onChange={(event) => setOrder(event.target.value as SortOrder)}
               aria-label="Sort analyses"
-              className="h-8 rounded-[10px] border border-line bg-surface px-2.5 text-xs text-ink focus:border-accent focus:outline-none"
+              className="h-8 rounded-[10px] border border-line bg-surface px-2.5 text-xs text-ink focus:border-accent focus-visible:ring-2 focus-visible:ring-accent/40"
             >
               <option value="newest">Newest first</option>
               <option value="oldest">Oldest first</option>

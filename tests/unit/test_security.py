@@ -96,6 +96,15 @@ def test_ensure_within_accepts_child_and_rejects_outside(tmp_path: Path) -> None
 
 def test_validate_relative_repo_path() -> None:
     assert validate_relative_repo_path("./src\\pkg/app.py") == "src/pkg/app.py"
-    for bad in ("", "../secret.py", "/etc/passwd", "C:/foo.py", ".git/config", "-flag.py", "a\x00b"):
+    bad_paths = (
+        "",
+        "../secret.py",
+        "/etc/passwd",
+        "C:/foo.py",
+        ".git/config",
+        "-flag.py",
+        "a\x00b",
+    )
+    for bad in bad_paths:
         with pytest.raises(InvalidReferenceError):
             validate_relative_repo_path(bad)

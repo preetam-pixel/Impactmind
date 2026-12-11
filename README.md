@@ -35,7 +35,7 @@ Explainable code-change impact analysis, dependency graph exploration, and dual 
 
 | Layer | Technologies |
 | --- | --- |
-| **Backend** | Python 3.11–3.12 (`>=3.11,<3.13`), FastAPI, Uvicorn, Pydantic v2, pydantic-settings, SQLAlchemy 2.0 (SQLite), NetworkX, GitPython / shell-free `git` subprocesses, scikit-learn, NumPy, joblib, httpx |
+| **Backend** | Python 3.11–3.12 (`>=3.11,<3.13`), FastAPI, Uvicorn, Pydantic v2, pydantic-settings, SQLAlchemy 2.0 (SQLite), NetworkX, shell-free `git` subprocesses, scikit-learn, NumPy, joblib, httpx |
 | **Frontend** | React 18, TypeScript 5, Vite 5, React Router 6, Tailwind CSS 3 |
 | **Quality & Testing** | pytest, pytest-cov, pytest-asyncio, Ruff, mypy (strict + `pydantic.mypy`), Vitest, Testing Library |
 

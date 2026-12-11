@@ -38,6 +38,7 @@ vi.mock('../api/client', () => ({
     chatAboutAnalysis: vi.fn(),
     clearAiChatHistory: vi.fn(),
     getMlStatus: vi.fn(),
+    getMlProgress: vi.fn(),
     trainMlModel: vi.fn(),
     reportUrl: vi.fn((id: string, format: string) => `http://localhost:8000/api/v1/analyses/${id}/report?format=${format}`),
   },
@@ -78,6 +79,18 @@ function successfulBackend() {
   api.deleteRepository.mockResolvedValue(undefined);
   api.deleteAnalysis.mockResolvedValue(undefined);
   api.getMlStatus.mockResolvedValue({ available: false, model: null });
+  api.getMlProgress.mockResolvedValue({
+    active: false,
+    stage: 'idle',
+    progress_percent: 0,
+    message: 'Ready to train',
+    current_source: null,
+    completed_sources: 0,
+    total_sources: 0,
+    current_commit: 0,
+    total_commits: 0,
+    updated_at: '2026-01-01T00:00:00Z',
+  });
 }
 
 function renderApp(route = '/') {
@@ -205,9 +218,11 @@ describe('dashboard API integration flows', () => {
     expect(
       await screen.findByText('Run tests/test_core.py to cover calculate().'),
     ).toBeInTheDocument();
-    expect(api.chatAboutAnalysis).toHaveBeenCalledWith(ANALYSIS_ID, {
-      messages: [{ role: 'user', content: 'Which test should I run?' }],
-    });
+    expect(api.chatAboutAnalysis).toHaveBeenCalledWith(
+      ANALYSIS_ID,
+      { messages: [{ role: 'user', content: 'Which test should I run?' }] },
+      expect.any(AbortSignal),
+    );
   });
 
   it('renders the interactive dependency graph and inspects a clicked node', async () => {
@@ -475,6 +490,10 @@ describe('dashboard API integration flows', () => {
       }),
     );
     expect(await screen.findByText('Trained via Git links')).toBeInTheDocument();
+    expect(screen.getByRole('progressbar', { name: 'ML model training progress' })).toHaveAttribute(
+      'aria-valuenow',
+      '100',
+    );
   });
 
   it('analyzes pre-commit new or updated code files without requiring base or target commits', async () => {
@@ -524,5 +543,59 @@ describe('dashboard API integration flows', () => {
         depth: 50,
       }),
     );
+  });
+
+  it('trims AI chat payload to 20 messages past 10 turns, rolls back on error, and guards stale analysisId', async () => {
+    const twentyMessages = Array.from({ length: 20 }, (_, idx) => ({
+      role: (idx % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+      content: `msg-${idx + 1}`,
+    }));
+    api.getAiChatHistory.mockResolvedValue({
+      analysis_id: ANALYSIS_ID,
+      messages: twentyMessages,
+      model: 'gemini-2.5-flash',
+      updated_at: '2026-01-01T00:00:00Z',
+    });
+    api.chatAboutAnalysis.mockResolvedValue({
+      analysis_id: ANALYSIS_ID,
+      reply: 'Turn 11 grounded reply',
+      model: 'gemini-2.5-flash',
+      generated_at: '2026-01-01T00:01:00Z',
+    });
+
+    const { unmount } = renderApp(`/analysis/${ANALYSIS_ID}`);
+    const input = await screen.findByLabelText('Ask AI about this analysis');
+    await screen.findByText('msg-20');
+
+    await userEvent.type(input, 'Turn 11 question');
+    await userEvent.click(screen.getByRole('button', { name: 'Send' }));
+
+    await waitFor(() => expect(api.chatAboutAnalysis).toHaveBeenCalledTimes(1));
+    const sentPayload = api.chatAboutAnalysis.mock.calls[0][1];
+    expect(sentPayload.messages).toHaveLength(20);
+    expect(sentPayload.messages[0].content).toBe('msg-2');
+    expect(sentPayload.messages[19]).toEqual({ role: 'user', content: 'Turn 11 question' });
+    expect(await screen.findByText('Turn 11 grounded reply')).toBeInTheDocument();
+
+    // Now simulate an API error and confirm optimistic message is rolled back and draft restored
+    api.chatAboutAnalysis.mockRejectedValueOnce(new Error('Provider error 502'));
+    await userEvent.type(input, 'Failing question');
+    await userEvent.click(screen.getByRole('button', { name: 'Send' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Provider error 502');
+    expect(screen.queryByText('Failing question')).not.toBeInTheDocument();
+    expect(input).toHaveValue('Failing question');
+
+    // Verify stale analysisId / unmount aborts in-flight requests cleanly
+    let capturedSignal: AbortSignal | undefined;
+    api.chatAboutAnalysis.mockImplementationOnce((_id, _body, signal) => {
+      capturedSignal = signal;
+      return new Promise(() => {});
+    });
+    await userEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await waitFor(() => expect(capturedSignal).toBeDefined());
+    expect(capturedSignal?.aborted).toBe(false);
+    unmount();
+    expect(capturedSignal?.aborted).toBe(true);
   });
 });

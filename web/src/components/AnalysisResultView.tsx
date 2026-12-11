@@ -332,8 +332,14 @@ export function AnalysisResultView({
                 <li key={factor.factor}>
                   <div className="flex items-baseline justify-between gap-3">
                     <p className="font-mono text-xs font-medium text-ink">{factor.factor}</p>
-                    <p className="text-xs font-medium tabular-nums text-accent">
-                      +{factor.contribution.toFixed(3)}
+                    <p
+                      className={`text-xs font-medium tabular-nums ${
+                        factor.contribution < 0 ? 'text-risk-low' : 'text-accent'
+                      }`}
+                    >
+                      {factor.contribution >= 0
+                        ? `+${factor.contribution.toFixed(3)}`
+                        : factor.contribution.toFixed(3)}
                     </p>
                   </div>
                   <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-sidebar">
@@ -442,7 +448,7 @@ export function AnalysisResultView({
                           type="button"
                           onClick={() => toggleDiff(file.path)}
                           aria-expanded={isExpanded}
-                          className="rounded-[10px] border border-line bg-raised px-2.5 py-1 text-xs font-medium text-ink transition-colors hover:border-accent hover:text-accent"
+                          className="rounded-[10px] border border-line bg-raised px-2.5 py-1 text-xs font-medium text-ink transition-colors hover:border-accent hover:text-accent focus-visible:ring-2 focus-visible:ring-accent/40"
                         >
                           {isExpanded ? 'Hide diff' : `View diff (${hunks.length})`}
                         </button>

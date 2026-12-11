@@ -68,7 +68,9 @@ def test_spa_static_serving_and_fallback(tmp_path, settings) -> None:
 
     dist_dir = tmp_path / "dist"
     (dist_dir / "assets").mkdir(parents=True)
-    (dist_dir / "index.html").write_text("<html><body>IMPACTMIND SPA</body></html>", encoding="utf-8")
+    (dist_dir / "index.html").write_text(
+        "<html><body>IMPACTMIND SPA</body></html>", encoding="utf-8"
+    )
     (dist_dir / "assets" / "app.js").write_text("console.log('ok');", encoding="utf-8")
 
     app_with_dist = create_app(settings, frontend_dist_dir=dist_dir)

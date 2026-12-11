@@ -8,13 +8,16 @@ textconv filters so reading a repository can never execute repository-provided c
 
 from __future__ import annotations
 
+import contextlib
 import os
 import subprocess
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from impactmind.core.errors import GitCommandError
-from impactmind.core.limits import ResourceLimits, enforce_size
+from impactmind.core.errors import GitCommandError, ResourceLimitError
+from impactmind.core.limits import ResourceLimits
 
 # Deterministic, non-interactive Git environment. GIT_CONFIG_NOSYSTEM prevents a
 # machine-level config from defining external diff or filter drivers.
@@ -100,49 +103,127 @@ class GitRunner:
             environment[f"GIT_CONFIG_KEY_{index}"] = key
             environment[f"GIT_CONFIG_VALUE_{index}"] = value
 
+        limit = self._limits.max_diff_bytes if max_output_bytes is None else max_output_bytes
+        chunk_size = 65_536
+        stderr_cap = 1_048_576
+
         try:
-            completed = subprocess.run(
+            proc = subprocess.Popen(
                 command,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 env=environment,
                 shell=False,
-                timeout=self._limits.git_timeout_seconds,
-                check=False,
             )
-        except subprocess.TimeoutExpired as exc:
-            raise GitCommandError(
-                "Git command exceeded the configured timeout",
-                details={
-                    "command": "git " + " ".join(args),
-                    "timeout_seconds": self._limits.git_timeout_seconds,
-                },
-            ) from exc
         except OSError as exc:
             raise GitCommandError(
                 "Git executable could not be started",
                 details={"command": "git " + " ".join(args), "reason": str(exc)},
             ) from exc
 
-        limit = self._limits.max_diff_bytes if max_output_bytes is None else max_output_bytes
-        enforce_size(completed.stdout.encode("utf-8", errors="replace"), limit, "git output")
+        timed_out = threading.Event()
 
-        if check and completed.returncode != 0:
+        def _on_timeout() -> None:
+            timed_out.set()
+            proc.kill()
+
+        timer = threading.Timer(self._limits.git_timeout_seconds, _on_timeout)
+        timer.daemon = True
+
+        stderr_chunks: list[bytes] = []
+
+        def _drain_stderr() -> None:
+            pipe = proc.stderr
+            if pipe is None:
+                return
+            total_err = 0
+            try:
+                while True:
+                    chunk = pipe.read(chunk_size)
+                    if not chunk:
+                        break
+                    if total_err < stderr_cap:
+                        remaining_err = stderr_cap - total_err
+                        stderr_chunks.append(chunk[:remaining_err])
+                        total_err += min(len(chunk), remaining_err)
+            except OSError:
+                pass
+
+        stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        stdout_chunks: list[bytes] = []
+        total_stdout = 0
+        deadline = time.monotonic() + self._limits.git_timeout_seconds
+
+        timer.start()
+        stderr_thread.start()
+        try:
+            stdout_pipe = proc.stdout
+            if stdout_pipe is not None:
+                while True:
+                    chunk = stdout_pipe.read(chunk_size)
+                    if not chunk:
+                        break
+                    total_stdout += len(chunk)
+                    if total_stdout > limit:
+                        timer.cancel()
+                        proc.kill()
+                        with contextlib.suppress(subprocess.TimeoutExpired):
+                            proc.wait(timeout=5)
+                        raise ResourceLimitError(
+                            "git output exceeds the configured size limit",
+                            details={"label": "git output", "size": total_stdout, "limit": limit},
+                        )
+                    stdout_chunks.append(chunk)
+
+            remaining = max(0.05, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired as exc:
+                proc.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=5)
+                raise GitCommandError(
+                    "Git command exceeded the configured timeout",
+                    details={
+                        "command": "git " + " ".join(args),
+                        "timeout_seconds": self._limits.git_timeout_seconds,
+                    },
+                ) from exc
+        finally:
+            timer.cancel()
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    with contextlib.suppress(OSError):
+                        pipe.close()
+            stderr_thread.join(timeout=1.0)
+
+        if timed_out.is_set():
+            raise GitCommandError(
+                "Git command exceeded the configured timeout",
+                details={
+                    "command": "git " + " ".join(args),
+                    "timeout_seconds": self._limits.git_timeout_seconds,
+                },
+            )
+
+        stdout_text = b"".join(stdout_chunks).decode("utf-8", errors="replace")
+        stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+        returncode = int(proc.returncode or 0)
+
+        if check and returncode != 0:
             raise GitCommandError(
                 "Git command failed",
                 details={
                     "command": "git " + " ".join(args),
-                    "returncode": completed.returncode,
-                    "stderr": completed.stderr.strip()[:500],
+                    "returncode": returncode,
+                    "stderr": stderr_text.strip()[:500],
                 },
             )
 
         return GitResult(
-            stdout=completed.stdout,
-            stderr=completed.stderr,
-            returncode=completed.returncode,
+            stdout=stdout_text,
+            stderr=stderr_text,
+            returncode=returncode,
         )
 
     def diff(self, *revisions: str) -> str:

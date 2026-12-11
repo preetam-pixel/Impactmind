@@ -9,7 +9,11 @@ import pytest
 from sqlalchemy.orm import Session
 
 from fixtures.git_helpers import commit_file, git, init_repo, write_file
-from impactmind.contracts.api import CreateAnalysisRequest, ProposedFileInput, RegisterRepositoryRequest
+from impactmind.contracts.api import (
+    CreateAnalysisRequest,
+    ProposedFileInput,
+    RegisterRepositoryRequest,
+)
 from impactmind.contracts.common import AnalysisStatus, ChangeType, ComparisonKind, PredictionMode
 from impactmind.core.config import Settings
 from impactmind.core.errors import GitCommandError
@@ -229,3 +233,43 @@ def test_working_tree_analysis_includes_untracked_files_before_commit(
         c.path == "draft_report.py" and c.change_type is ChangeType.ADDED
         for c in result.changed_files
     )
+
+
+def test_commit_analysis_parses_target_commit_snapshot_instead_of_working_tree(
+    settings: Settings, db_session: Session
+) -> None:
+    root = settings.allowed_repo_root_paths[0] / "historical-snapshot"
+    init_repo(root)
+    c1 = commit_file(
+        root,
+        "engine.py",
+        "def legacy_calc(x):\n    return x + 1\n",
+        "initial legacy_calc",
+    )
+    c2 = commit_file(
+        root,
+        "engine.py",
+        "def legacy_calc(x):\n    if x < 0:\n        return 0\n    return x + 2\n",
+        "update legacy_calc",
+    )
+    # Subsequent commit deletes legacy_calc and replaces it with modern_calc at HEAD,
+    # and an uncommitted working-tree file adds noise.
+    commit_file(
+        root,
+        "engine.py",
+        "def modern_calc(x):\n    return x * 10\n",
+        "replace legacy_calc with modern_calc",
+    )
+    write_file(root, "engine.py", "def broken_uncommitted(\n")
+
+    orchestrator = _orchestrator(settings)
+    repository_id = _register(orchestrator, db_session, root)
+    req = CreateAnalysisRequest(repository_id=UUID(repository_id), base_ref=c1, target_ref=c2)
+    created = orchestrator.create_analysis(db_session, req)
+    result = orchestrator.execute(created.analysis_id, req)
+
+    changed_names = {sym.name for sym in result.changed_symbols}
+    assert changed_names == {"legacy_calc"}
+    assert "modern_calc" not in changed_names
+    assert not result.warnings
+    assert result.features.values["function_complexity"].available is True

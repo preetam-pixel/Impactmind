@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import tempfile
+import threading
 from collections import Counter
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -53,6 +56,7 @@ ML_FEATURE_NAMES: tuple[str, ...] = (
 _ARTIFACT_NAME = "current.joblib"
 _META_NAME = "current.meta.json"
 _MIN_ROWS = 16
+_ARTIFACT_LOCK = threading.Lock()
 
 
 def _classify(score: float, thresholds: tuple[float, float]) -> RiskCategory:
@@ -212,8 +216,41 @@ def train_and_save_model(
     )
 
     model_dir.mkdir(parents=True, exist_ok=True)
-    joblib.dump(final_estimator, model_dir / _ARTIFACT_NAME)
-    (model_dir / _META_NAME).write_text(metadata.model_dump_json(indent=2), encoding="utf-8")
+    artifact_path = model_dir / _ARTIFACT_NAME
+    meta_path = model_dir / _META_NAME
+    meta_payload = metadata.model_dump_json(indent=2)
+
+    tmp_artifact: Path | None = None
+    tmp_meta: Path | None = None
+    with _ARTIFACT_LOCK:
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=model_dir, prefix=".tmp-model-", suffix=".joblib", delete=False
+            ) as handle:
+                tmp_artifact = Path(handle.name)
+            joblib.dump(final_estimator, tmp_artifact)
+
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=model_dir,
+                prefix=".tmp-meta-",
+                suffix=".json",
+                delete=False,
+            ) as meta_handle:
+                tmp_meta = Path(meta_handle.name)
+                meta_handle.write(meta_payload)
+                meta_handle.flush()
+                os.fsync(meta_handle.fileno())
+
+            os.replace(tmp_artifact, artifact_path)
+            tmp_artifact = None
+            os.replace(tmp_meta, meta_path)
+            tmp_meta = None
+        finally:
+            for leftover in (tmp_artifact, tmp_meta):
+                if leftover is not None:
+                    leftover.unlink(missing_ok=True)
     return metadata
 
 
@@ -233,15 +270,16 @@ class MLPredictor:
 
     def status(self) -> MLModelStatusResponse:
         """Return whether a trained model exists and its stored metadata."""
-        if not self._artifact_path.is_file() or not self._meta_path.is_file():
-            return MLModelStatusResponse(available=False, model=None)
-        try:
-            meta = MLModelMetadata.model_validate_json(
-                self._meta_path.read_text(encoding="utf-8")
-            )
-            return MLModelStatusResponse(available=True, model=meta)
-        except Exception as exc:
-            raise ModelArtifactError(f"Stored ML metadata is invalid: {exc}") from exc
+        with _ARTIFACT_LOCK:
+            if not self._artifact_path.is_file() or not self._meta_path.is_file():
+                return MLModelStatusResponse(available=False, model=None)
+            try:
+                meta = MLModelMetadata.model_validate_json(
+                    self._meta_path.read_text(encoding="utf-8")
+                )
+                return MLModelStatusResponse(available=True, model=meta)
+            except Exception as exc:
+                raise ModelArtifactError(f"Stored ML metadata is invalid: {exc}") from exc
 
     def predict(
         self,
@@ -249,19 +287,41 @@ class MLPredictor:
         thresholds: tuple[float, float],
     ) -> tuple[RiskAssessment, str] | None:
         """Score a FeatureSet when a trained model exists, or return None."""
-        status = self.status()
-        if not status.available or status.model is None:
-            return None
+        with _ARTIFACT_LOCK:
+            if not self._artifact_path.is_file() or not self._meta_path.is_file():
+                return None
+            try:
+                meta = MLModelMetadata.model_validate_json(
+                    self._meta_path.read_text(encoding="utf-8")
+                )
+            except Exception as exc:
+                raise ModelArtifactError(f"Stored ML metadata is invalid: {exc}") from exc
 
-        meta = status.model
+            if tuple(meta.feature_names) != ML_FEATURE_NAMES:
+                raise ModelArtifactError(
+                    "Stored ML model feature schema does not match the current feature set "
+                    f"(expected {len(ML_FEATURE_NAMES)} features, got {len(meta.feature_names)})"
+                )
+
+            try:
+                estimator = joblib.load(self._artifact_path)
+            except Exception as exc:
+                raise ModelArtifactError(f"Could not load ML artifact: {exc}") from exc
+
+        expected_features = getattr(estimator, "n_features_in_", None)
+        if expected_features is not None and int(expected_features) != len(ML_FEATURE_NAMES):
+            raise ModelArtifactError(
+                "Loaded ML estimator expects a different feature count "
+                f"({expected_features} != {len(ML_FEATURE_NAMES)})"
+            )
+
         try:
-            estimator = joblib.load(self._artifact_path)
-        except Exception as exc:
-            raise ModelArtifactError(f"Could not load ML artifact: {exc}") from exc
+            vector = features.vector(meta.feature_names)
+            matrix = np.asarray([vector], dtype=float)
+            prob = float(_positive_probabilities(estimator, matrix)[0])
+        except (KeyError, ValueError, TypeError) as exc:
+            raise ModelArtifactError(f"ML inference failed due to feature mismatch: {exc}") from exc
 
-        vector = features.vector(meta.feature_names)
-        matrix = np.asarray([vector], dtype=float)
-        prob = float(_positive_probabilities(estimator, matrix)[0])
         score = max(0.0, min(1.0, prob))
         category = _classify(score, thresholds)
 
@@ -340,15 +400,24 @@ def _explain_prediction(
     for name, raw_val, weight, impact in pairs:
         norm = min(1.0, max(0.0, abs(raw_val) / max_val))
         direction = ""
+        sign = 1.0
         if isinstance(estimator, Pipeline):
-            direction = " · increases risk" if impact >= 0 else " · lowers risk"
+            if impact >= 0:
+                direction = " · increases risk"
+            else:
+                direction = " · lowers risk"
+                sign = -1.0
+        raw_contribution = round(sign * weight * score, 4)
+        signed_contribution = (
+            0.0 if raw_contribution == 0.0 else max(-1.0, min(1.0, raw_contribution))
+        )
         contributions.append(
             FactorContribution(
                 factor=name,
                 raw_value=float(raw_val),
                 normalised_value=round(norm, 4),
                 weight=round(weight, 4),
-                contribution=round(weight * score, 4),
+                contribution=signed_contribution,
                 explanation=(
                     f"feature value {raw_val:g} (model importance weight {weight:.2f}{direction})"
                 ),

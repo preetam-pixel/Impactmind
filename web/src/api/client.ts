@@ -14,6 +14,7 @@ import type {
   InfoResponse,
   MLModelMetadata,
   MLModelStatusResponse,
+  MLTrainingProgress,
   MLTrainRequest,
   RegisterRepositoryRequest,
   ReportFormat,
@@ -178,6 +179,9 @@ export const apiClient = {
 
   getMlStatus: (signal?: AbortSignal): Promise<MLModelStatusResponse> =>
     get<MLModelStatusResponse>('/ml/status', signal),
+
+  getMlProgress: (signal?: AbortSignal): Promise<MLTrainingProgress> =>
+    get<MLTrainingProgress>('/ml/progress', signal),
 
   trainMlModel: (body: MLTrainRequest, signal?: AbortSignal): Promise<MLModelMetadata> =>
     post<MLModelMetadata>('/ml/train', body, signal),

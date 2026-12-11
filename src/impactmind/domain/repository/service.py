@@ -331,6 +331,7 @@ class RepositoryService:
         urls: Sequence[str],
         *,
         depth: int | None = 150,
+        on_source_start: Callable[[int, int, str], None] | None = None,
     ) -> Iterator[list[tuple[str, Path, str]]]:
         """Clone public HTTP(S) Git URLs into a transient folder without registering them."""
         roots = self._settings.allowed_repo_root_paths
@@ -344,11 +345,14 @@ class RepositoryService:
         session_dir = Path(tempfile.mkdtemp(prefix="train-", dir=tmp_parent))
         cloned: list[tuple[str, Path, str]] = []
         try:
+            total = len(safe_urls)
             for idx, safe_url in enumerate(safe_urls):
                 slug = derive_clone_dirname(safe_url)
+                display_name = slug.replace("--", "/")
+                if on_source_start is not None:
+                    on_source_start(idx, total, display_name)
                 dest = ensure_within(session_dir, session_dir / f"{idx:02d}-{slug}")
                 clone_public_repository(safe_url, dest, self._limits, depth=depth)
-                display_name = slug.replace("--", "/")
                 cloned.append((display_name, dest, safe_url))
             yield cloned
         finally:
@@ -445,7 +449,7 @@ class RepositoryService:
     def diff_proposed_files_with_refs(
         self, path: str | Path, proposed_files: Sequence[ProposedFileInput]
     ) -> ResolvedDiff:
-        """Build a bounded unified diff between the current repository and proposed pre-commit files."""
+        """Build a bounded unified diff against proposed pre-commit files."""
         runner = self._runner(path)
         head = self._resolve_head(runner)
         sections: list[str] = []
@@ -576,3 +580,124 @@ class RepositoryService:
         if current_sha is not None:
             entries.append((current_sha, current_author, tuple(current_files)))
         return tuple(entries)
+
+    def list_tree_blobs(
+        self,
+        path: str | Path,
+        ref: str,
+        *,
+        extensions: tuple[str, ...] = (".py",),
+        max_files: int | None = None,
+        allowed_roots: tuple[Path, ...] | None = None,
+    ) -> tuple[tuple[str, str, int], ...]:
+        """Return sorted ``(rel_path, blob_sha, size)`` entries for a Git commit tree."""
+        safe_ref = validate_ref_string(ref)
+        runner = self._runner(path, allowed_roots=allowed_roots)
+        result = runner.run("ls-tree", "-r", "-l", "-z", safe_ref, check=False)
+        if result.returncode != 0 or not result.stdout:
+            return ()
+
+        limit = self._limits.max_graph_nodes if max_files is None else max_files
+        blobs: list[tuple[str, str, int]] = []
+        for entry in result.stdout.split("\x00"):
+            if not entry or "\t" not in entry:
+                continue
+            meta, raw_rel = entry.split("\t", 1)
+            parts = meta.split()
+            if len(parts) < 4:
+                continue
+            _mode, obj_type, blob_sha, size_token = parts[0], parts[1], parts[2], parts[3]
+            if obj_type != "blob" or size_token == "-":
+                continue
+            try:
+                size = int(size_token)
+            except ValueError:
+                continue
+            if size > self._limits.max_file_bytes:
+                continue
+            rel = raw_rel.replace("\\", "/").lstrip("/")
+            if not rel:
+                continue
+            segments = rel.split("/")
+            if any(
+                seg in IGNORED_DIRECTORIES or seg.startswith(".")
+                for seg in segments[:-1]
+            ):
+                continue
+            if extensions and not any(rel.lower().endswith(ext) for ext in extensions):
+                continue
+            blobs.append((rel, blob_sha, size))
+
+        blobs.sort(key=lambda item: item[0])
+        return tuple(blobs[:limit])
+
+    def read_blob_text(
+        self,
+        path: str | Path,
+        blob_sha: str,
+        *,
+        allowed_roots: tuple[Path, ...] | None = None,
+    ) -> str | None:
+        """Read UTF-8 text for one Git blob SHA, or ``None`` if binary."""
+        safe_sha = validate_ref_string(blob_sha)
+        runner = self._runner(path, allowed_roots=allowed_roots)
+        result = runner.run(
+            "cat-file",
+            "blob",
+            safe_sha,
+            check=False,
+            max_output_bytes=self._limits.max_file_bytes,
+        )
+        if result.returncode != 0:
+            raise GitCommandError(
+                "Git blob could not be read",
+                details={"blob": safe_sha, "stderr": result.stderr.strip()[:300]},
+            )
+        if "\x00" in result.stdout:
+            return None
+        return result.stdout
+
+    def collect_sources_at_ref(
+        self,
+        path: str | Path,
+        ref: str,
+        *,
+        extensions: tuple[str, ...] = (".py",),
+        max_files: int | None = None,
+        allowed_roots: tuple[Path, ...] | None = None,
+    ) -> dict[str, str]:
+        """Read supported UTF-8 source files from a historical Git tree snapshot."""
+        safe_ref = validate_ref_string(ref)
+        runner = self._runner(path, allowed_roots=allowed_roots)
+        entries = self.list_tree_blobs(
+            runner.root,
+            safe_ref,
+            extensions=extensions,
+            max_files=max_files,
+            allowed_roots=allowed_roots,
+        )
+        sources: dict[str, str] = {}
+        blob_cache: dict[str, str | None] = {}
+        for rel_path, blob_sha, _size in entries:
+            if blob_sha not in blob_cache:
+                result = runner.run(
+                    "cat-file",
+                    "blob",
+                    validate_ref_string(blob_sha),
+                    check=False,
+                    max_output_bytes=self._limits.max_file_bytes,
+                )
+                if result.returncode != 0:
+                    raise GitCommandError(
+                        "Git blob could not be read",
+                        details={
+                            "ref": safe_ref,
+                            "path": rel_path,
+                            "stderr": result.stderr.strip()[:300],
+                        },
+                    )
+                blob_cache[blob_sha] = None if "\x00" in result.stdout else result.stdout
+            text = blob_cache[blob_sha]
+            if text is not None:
+                sources[rel_path] = text
+        return sources

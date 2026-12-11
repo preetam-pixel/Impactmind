@@ -54,8 +54,9 @@
     background-color: #B4BACB;
   }
 
-  :focus-visible {
-    outline: none;
+  :where(a, button, input, select, textarea, summary, [role='button'], [tabindex]):focus-visible {
+    outline: 2px solid rgba(85, 125, 235, 0.8);
+    outline-offset: 2px;
   }
 
   @media (prefers-reduced-motion: reduce) {

@@ -54,7 +54,9 @@ class MLTrainRequest(FrozenModel):
     @model_validator(mode="after")
     def _validate_repositories(self) -> MLTrainRequest:
         if not self.resolved_repository_ids and not self.resolved_repository_urls:
-            raise ValueError("Provide at least one repository_id, repository_ids, or repository_urls")
+            raise ValueError(
+                "Provide at least one repository_id, repository_ids, or repository_urls"
+            )
         return self
 
     @property
@@ -79,6 +81,32 @@ class MLTrainRequest(FrozenModel):
             if cleaned and cleaned not in ordered:
                 ordered.append(cleaned)
         return tuple(ordered)
+
+
+MLTrainingStage = Literal[
+    "idle",
+    "cloning",
+    "mining",
+    "evaluating",
+    "saving",
+    "succeeded",
+    "failed",
+]
+
+
+class MLTrainingProgress(FrozenModel):
+    """Live progress snapshot for an in-flight or recent ML training run."""
+
+    active: bool = False
+    stage: MLTrainingStage = "idle"
+    progress_percent: int = Field(default=0, ge=0, le=100)
+    message: str = "Ready to train"
+    current_source: str | None = None
+    completed_sources: int = Field(default=0, ge=0)
+    total_sources: int = Field(default=0, ge=0)
+    current_commit: int = Field(default=0, ge=0)
+    total_commits: int = Field(default=0, ge=0)
+    updated_at: datetime
 
 
 class MLModelStatusResponse(FrozenModel):
